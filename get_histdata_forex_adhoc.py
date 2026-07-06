@@ -1,6 +1,6 @@
 # This py script is for adhoc historical data import for Forex pairs
 # Reads forex symbols from dbo.forex_master where process_flag='Y' and fetches specified number of days
-# Uses Polygon.io API for accurate forex data
+# Uses OANDA v20 REST API for accurate forex data
 import os
 import pandas as pd
 import pyodbc
@@ -8,6 +8,14 @@ import requests
 from datetime import datetime, timedelta
 import time
 from dotenv import load_dotenv
+import sys
+
+# Fix Windows console encoding (charmap) — without this, emoji in print statements
+# crash under cp1252 consoles (e.g. Task Scheduler / plain cmd)
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+if hasattr(sys.stderr, 'reconfigure'):
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 load_dotenv()
 
@@ -17,16 +25,21 @@ database = "stockdata_db"
 source_table = "forex_master"
 target_table = "forex_hist_data"
 
-# Polygon.io API Configuration
-POLYGON_API_KEY = os.getenv("POLYGON_API_KEY")
-if not POLYGON_API_KEY:
-    print("❌ POLYGON_API_KEY not found in .env file. Exiting.")
+# OANDA v20 REST API Configuration
+OANDA_API_TOKEN = os.getenv("OANDA_API_TOKEN")
+if not OANDA_API_TOKEN:
+    print("❌ OANDA_API_TOKEN not found in .env file. Exiting.")
     exit()
+OANDA_ENVIRONMENT = os.getenv("OANDA_ENVIRONMENT", "practice")  # "practice" or "live"
+OANDA_BASE_URL = (
+    "https://api-fxpractice.oanda.com" if OANDA_ENVIRONMENT == "practice"
+    else "https://api-fxtrade.oanda.com"
+)
 
 # Configuration - Change these as needed
 DAYS_TO_FETCH = 365  # Number of days of historical data to fetch
 BATCH_SIZE = 50      # Commit after every N records
-API_WAIT_TIME = 1    # Polygon paid tier — no aggressive rate limiting needed
+API_WAIT_TIME = 1    # OANDA allows 120 req/s; small delay between pairs is sufficient
 
 # Connect to SQL Server
 try:
@@ -58,15 +71,16 @@ try:
         exit()
     
     print(f"📊 Found {len(forex_symbols)} forex pairs to process (process_flag='Y').")
-    print(f"📅 Fetching last {DAYS_TO_FETCH} days of historical data using Polygon.io API...")
+    print(f"📅 Fetching last {DAYS_TO_FETCH} days of historical data using OANDA v20 REST API...")
 except Exception as e:
     print("❌ Failed to fetch forex symbols:", e)
     exit()
 
-# Function to fetch forex data from Polygon.io
-def fetch_forex_data_polygon(from_currency, to_currency, api_key, days_back=365):
+# Function to fetch forex data from OANDA v20 REST API
+def fetch_forex_data_oanda(from_currency, to_currency, api_token, days_back=365, oanda_base_url=None):
     """
-    Fetch forex data from Polygon.io API for a historical date range
+    Fetch forex daily mid-price candles from OANDA v20 REST API for a historical date range.
+    Daily bars are aligned to 17:00 New York time (standard forex NY close convention).
 
     Parameters:
     -----------
@@ -74,29 +88,40 @@ def fetch_forex_data_polygon(from_currency, to_currency, api_key, days_back=365)
         Base currency (e.g., 'AUD', 'EUR')
     to_currency : str
         Quote currency (e.g., 'USD')
-    api_key : str
-        Your Polygon.io API key
+    api_token : str
+        OANDA v20 personal access token
     days_back : int
         Number of days of historical data to fetch
+    oanda_base_url : str
+        OANDA API base URL (practice or live environment)
 
     Returns:
     --------
     pd.DataFrame with columns: trading_date, open_price, high_price, low_price, close_price, volume
     """
-    symbol = f"C:{from_currency}{to_currency}"
-    from_date = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%d')
-    to_date = datetime.now().strftime('%Y-%m-%d')
+    # OANDA instrument format: EUR_USD, GBP_USD, etc.
+    instrument = f"{from_currency}_{to_currency}"
+    from_dt = (datetime.now() - timedelta(days=days_back)).strftime('%Y-%m-%dT00:00:00Z')
+    to_dt = datetime.now().strftime('%Y-%m-%dT00:00:00Z')
 
-    url = f"https://api.polygon.io/v2/aggs/ticker/{symbol}/range/1/day/{from_date}/{to_date}"
+    url = f"{oanda_base_url}/v3/instruments/{instrument}/candles"
+    headers = {
+        'Authorization': f'Bearer {api_token}',
+        'Accept-Datetime-Format': 'RFC3339',
+    }
+    # OANDA returns max 5000 candles per request — one call covers up to ~19 years of daily bars
     params = {
-        'apiKey': api_key,
-        'adjusted': 'true',
-        'limit': 50000
+        'price': 'M',                          # Mid prices (bid/ask average)
+        'granularity': 'D',                    # Daily bars
+        'from': from_dt,
+        'to': to_dt,
+        'dailyAlignment': '17',                # 5pm NY close convention
+        'alignmentTimezone': 'America/New_York',
     }
 
     for attempt in range(3):
         try:
-            response = requests.get(url, params=params, timeout=30)
+            response = requests.get(url, headers=headers, params=params, timeout=30)
 
             if response.status_code == 429:
                 wait = 60 * (attempt + 1)
@@ -104,26 +129,40 @@ def fetch_forex_data_polygon(from_currency, to_currency, api_key, days_back=365)
                 time.sleep(wait)
                 continue
 
+            if response.status_code == 401:
+                print(f"  ❌ OANDA 401 Unauthorized — check OANDA_API_TOKEN in .env")
+                return pd.DataFrame()
+
+            if response.status_code == 404:
+                print(f"  ❌ OANDA 404 — instrument {instrument} not found or not supported on this account")
+                return pd.DataFrame()
+
             response.raise_for_status()
             data = response.json()
 
-            if data.get('status') == 'ERROR':
-                print(f"  ❌ Polygon API Error: {data.get('error')}")
-                return pd.DataFrame()
+            # Filter to complete candles only (incomplete = still forming in current session)
+            candles = [c for c in data.get('candles', []) if c.get('complete', False)]
 
-            if data.get('resultsCount', 0) == 0:
-                print(f"  ❌ No data returned from Polygon for {from_currency}/{to_currency}")
+            if not candles:
+                print(f"  ❌ No data returned from OANDA for {from_currency}/{to_currency}")
                 return pd.DataFrame()
 
             records = []
-            for bar in data['results']:
+            for candle in candles:
+                # Daily bars are anchored to 17:00 New York time, so a bar starting
+                # 5pm NY on day D represents trading day D+1.
+                # pd.Timestamp handles OANDA's nanosecond-precision RFC3339 timestamps,
+                # which datetime.fromisoformat cannot parse
+                candle_start = pd.Timestamp(candle['time']).tz_convert('America/New_York')
+                trading_date = candle_start.date() + timedelta(days=1)
+                mid = candle['mid']
                 records.append({
-                    'trading_date': datetime.utcfromtimestamp(bar['t'] / 1000).date(),
-                    'open_price': float(bar['o']),
-                    'high_price': float(bar['h']),
-                    'low_price': float(bar['l']),
-                    'close_price': float(bar['c']),
-                    'volume': int(bar.get('v', 0))
+                    'trading_date': trading_date,
+                    'open_price': float(mid['o']),
+                    'high_price': float(mid['h']),
+                    'low_price': float(mid['l']),
+                    'close_price': float(mid['c']),
+                    'volume': int(candle.get('volume', 0))  # Tick volume (price tick count)
                 })
 
             df = pd.DataFrame(records)
@@ -152,8 +191,8 @@ for idx, (symbol, currency_from, currency_to, yfinance_symbol) in enumerate(fore
         print(f"[{idx}/{len(forex_symbols)}] 🔄 Processing {symbol} ({currency_from}/{currency_to})...")
         print(f"{'='*70}")
         
-        # Fetch data from Polygon.io
-        hist = fetch_forex_data_polygon(currency_from, currency_to, POLYGON_API_KEY, DAYS_TO_FETCH)
+        # Fetch data from OANDA
+        hist = fetch_forex_data_oanda(currency_from, currency_to, OANDA_API_TOKEN, DAYS_TO_FETCH, OANDA_BASE_URL)
         
         if hist.empty:
             print(f"  ⚠️  No data found for {symbol}. Skipping...")
@@ -271,7 +310,7 @@ for idx, (symbol, currency_from, currency_to, yfinance_symbol) in enumerate(fore
         except Exception as flag_error:
             print(f"    ⚠️  Could not reset flag: {str(flag_error)}")
         
-        # Rate limiting - minimal wait for Polygon.io paid tier
+        # Rate limiting - minimal wait between pairs for OANDA
         if idx < len(forex_symbols):
             print(f"  ⏳ Waiting {API_WAIT_TIME} second (rate limit)...")
             time.sleep(API_WAIT_TIME)
@@ -288,7 +327,7 @@ conn.close()
 
 # Final Summary
 print("\n" + "="*70)
-print("📊 FOREX HISTORICAL DATA IMPORT SUMMARY (Polygon.io)")
+print("📊 FOREX HISTORICAL DATA IMPORT SUMMARY (OANDA v20 REST API)")
 print("="*70)
 print(f"✅ Symbols successfully processed: {success_count}/{len(forex_symbols)}")
 print(f"❌ Symbols with errors: {error_count}")
@@ -296,10 +335,10 @@ print(f"📝 Total records processed: {total_records}")
 print(f"  ➕ New records inserted: {insert_count}")
 print(f"  🔄 Existing records updated: {update_count}")
 print(f"📅 Historical period: Last {DAYS_TO_FETCH} days")
-print(f"🔑 API Source: Polygon.io")
+print(f"🔑 API Source: OANDA v20 REST API ({OANDA_ENVIRONMENT})")
 print("="*70)
 print("\n💡 TIPS:")
 print("   • Set process_flag='Y' in forex_master for symbols you want to process")
 print("     Example: UPDATE forex_master SET process_flag='Y' WHERE symbol IN ('EURUSD', 'GBPUSD')")
-print("   • Polygon.io fetches the full date range in a single API call per pair")
-print("   • Data is reliable with paid Polygon.io membership\n")
+print("   • OANDA fetches the full date range in a single API call per pair (max 5000 candles)")
+print("   • Prices are mid (bid/ask average), daily bars aligned to 5pm New York close\n")

@@ -22,6 +22,7 @@ import argparse
 import logging
 import sys
 import os
+import time
 from datetime import datetime, timedelta
 
 # ============================================================
@@ -80,15 +81,25 @@ INDIA_SECTOR_INDICES = {
     '^CNXIT': 'nifty_it',
     '^NSEBANK': 'nifty_bank',
     '^CNXPHARMA': 'nifty_pharma',
-    '^CNXAUTO': 'nifty_auto',
-    '^CNXFMCG': 'nifty_fmcg',
+    # Yahoo stopped serving history for ^CNXAUTO / ^CNXFMCG (only the latest day,
+    # so returns were always NULL since 2026-07-20). Use the tracking ETFs instead
+    # (return correlation vs index: AUTOBEES 0.993, FMCGIETF 0.952).
+    'AUTOBEES.NS': 'nifty_auto',
+    'FMCGIETF.NS': 'nifty_fmcg',
 }
 
 # All tickers combined
 ALL_TICKERS = {**GLOBAL_TICKERS, **US_SECTOR_ETFS, **INDIA_SECTOR_INDICES}
 
+# India tickers whose daily bar can lag on Yahoo (see fill_lagging_india_closes)
+INDIA_TICKERS = ['^INDIAVIX', '^NSEI', *INDIA_SECTOR_INDICES]
+
 # Backfill period
 BACKFILL_DAYS = 730  # ~2 years
+
+# Re-download tickers that failed (e.g. yfinance timeouts) this many times
+DOWNLOAD_RETRIES = 3
+RETRY_DELAY_SEC = 10
 
 # ============================================================
 # Table DDL
@@ -178,17 +189,11 @@ def get_last_date(conn):
     return result
 
 
-def download_data(start_date, end_date):
-    """Batch-download all tickers from yfinance."""
-    all_yf_tickers = list(ALL_TICKERS.keys())
-    ticker_str = ' '.join(all_yf_tickers)
-
-    logger.info(f"Downloading {len(all_yf_tickers)} tickers from {start_date} to {end_date}")
-    logger.info(f"Tickers: {ticker_str}")
-
+def fetch_closes(tickers, start_date, end_date):
+    """Batch-download tickers from yfinance; return {yf_ticker: Close series} for tickers with data."""
     try:
         raw = yf.download(
-            ticker_str,
+            ' '.join(tickers),
             start=start_date.strftime('%Y-%m-%d'),
             end=end_date.strftime('%Y-%m-%d'),
             interval='1d',
@@ -198,35 +203,117 @@ def download_data(start_date, end_date):
         )
     except Exception as e:
         logger.error(f"yfinance download failed: {e}")
-        return pd.DataFrame()
+        return {}
 
+    closes = {}
     if raw.empty:
+        return closes
+
+    for yf_ticker in tickers:
+        # Handle multi-ticker download column structure
+        if isinstance(raw.columns, pd.MultiIndex):
+            if yf_ticker not in raw.columns.get_level_values(0):
+                continue
+            ticker_data = raw[yf_ticker]
+        else:
+            ticker_data = raw
+
+        if 'Close' not in ticker_data.columns:
+            continue
+
+        # Keep only this ticker's own trading days. The batch index is the union of
+        # US and India calendars, so without dropna a holiday in one market (e.g.
+        # NSE open, US closed) made the other market's next-day return NaN.
+        close = ticker_data['Close'].astype(float).dropna()
+        if not close.empty:
+            closes[yf_ticker] = close
+
+    return closes
+
+
+def fill_lagging_india_closes(closes):
+    """Fill India sessions missing from Yahoo's daily bars with the last 5-min bar close.
+
+    Yahoo often hasn't published the India daily bar for today by the time this runs
+    (4:25 PM ET), so the NSE ML pipeline scored on NULL/stale India context. Intraday
+    bars are available (Nifty/sector last bar == official close; India VIX within ~1%).
+    These values are provisional: the next run's 7-day lookback overwrites them with
+    the official daily close.
+    """
+    try:
+        intra = yf.download(
+            ' '.join(INDIA_TICKERS),
+            period='5d',
+            interval='5m',
+            group_by='ticker',
+            auto_adjust=True,
+            threads=True,
+        )
+    except Exception as e:
+        logger.warning(f"Intraday download failed, skipping India same-day fallback: {e}")
+        return
+
+    if intra.empty or not isinstance(intra.columns, pd.MultiIndex):
+        return
+
+    for yf_ticker in INDIA_TICKERS:
+        daily = closes.get(yf_ticker)
+        # Only extend an existing daily series; never replace official closes
+        if daily is None or yf_ticker not in intra.columns.get_level_values(0):
+            continue
+
+        bars = intra[yf_ticker]['Close'].dropna()
+        if bars.empty:
+            continue
+        if bars.index.tz is None:
+            bars.index = bars.index.tz_localize('UTC')
+        bars.index = bars.index.tz_convert('Asia/Kolkata')
+
+        session_close = bars.groupby(bars.index.date).last()
+        session_close.index = pd.to_datetime(session_close.index)
+        session_close = session_close[session_close.index > daily.index.max()]
+        if session_close.empty:
+            continue
+
+        closes[yf_ticker] = pd.concat([daily, session_close]).astype(float)
+        dates = ', '.join(str(d.date()) for d in session_close.index)
+        logger.warning(f"{yf_ticker}: daily bar not yet published for {dates}, using provisional intraday close")
+
+
+def download_data(start_date, end_date):
+    """Batch-download all tickers from yfinance, retrying any that failed."""
+    all_yf_tickers = list(ALL_TICKERS.keys())
+
+    logger.info(f"Downloading {len(all_yf_tickers)} tickers from {start_date} to {end_date}")
+    logger.info(f"Tickers: {' '.join(all_yf_tickers)}")
+
+    closes = fetch_closes(all_yf_tickers, start_date, end_date)
+
+    for attempt in range(1, DOWNLOAD_RETRIES + 1):
+        missing = [t for t in all_yf_tickers if t not in closes]
+        if not missing:
+            break
+        logger.warning(f"Retry {attempt}/{DOWNLOAD_RETRIES} for {len(missing)} failed tickers: {' '.join(missing)}")
+        time.sleep(RETRY_DELAY_SEC)
+        closes.update(fetch_closes(missing, start_date, end_date))
+
+    if not closes:
         logger.warning("No data returned from yfinance")
         return pd.DataFrame()
 
-    # Build a clean DataFrame with one row per trading date
-    result = pd.DataFrame(index=raw.index)
+    fill_lagging_india_closes(closes)
+
+    # Build a clean DataFrame with one row per trading date (union of all markets)
+    result = pd.DataFrame(index=pd.concat(closes, axis=1).sort_index().index)
     result.index.name = 'trading_date'
 
     for yf_ticker, col_prefix in ALL_TICKERS.items():
         try:
-            # Handle multi-ticker download column structure
-            if isinstance(raw.columns, pd.MultiIndex):
-                if yf_ticker in raw.columns.get_level_values(0):
-                    ticker_data = raw[yf_ticker]
-                else:
-                    logger.warning(f"{yf_ticker} ({col_prefix}): not in download results, skipping")
-                    continue
-            else:
-                # Single ticker case (shouldn't happen with batch, but handle it)
-                ticker_data = raw
-
-            close_col = 'Close'
-            if close_col not in ticker_data.columns:
-                logger.warning(f"{yf_ticker} ({col_prefix}): no 'Close' column, skipping")
+            if yf_ticker not in closes:
+                logger.warning(f"{yf_ticker} ({col_prefix}): no data after {DOWNLOAD_RETRIES} retries, skipping")
                 continue
 
-            close = ticker_data[close_col].astype(float)
+            close = closes[yf_ticker]
 
             # For volatility indices and yield: store close + daily change
             if col_prefix in ('vix', 'india_vix'):

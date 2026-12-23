@@ -181,7 +181,18 @@ def fetch_forex_latest(from_currency, to_currency, api_token, target_date, oanda
                 logger.warning(f"No complete candle data from OANDA for {from_currency}/{to_currency} on {target_date}")
                 return None
 
-            # Take the last complete candle in the window (closest to target date)
+            # Pick the candle whose 17:00 NY close falls on target_date. Each candle's 'time' is its
+            # open (17:00 NY the prior day), so close date = open (NY) + 1 day. Taking candles[-1]
+            # would grab the following day's bar when backfilling a past date.
+            def candle_close_date(c):
+                open_utc = datetime.strptime(c['time'][:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=ZoneInfo('UTC'))
+                return (open_utc.astimezone(ZoneInfo('America/New_York')) + timedelta(days=1)).date()
+
+            candles = [c for c in candles if candle_close_date(c) == target_date]
+            if not candles:
+                logger.warning(f"No complete candle closing on {target_date} from OANDA for {from_currency}/{to_currency}")
+                return None
+
             candle = candles[-1]
             mid = candle['mid']
 
